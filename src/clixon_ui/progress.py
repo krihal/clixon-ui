@@ -11,6 +11,7 @@ be opened, `connected` stays False and callers fall back to polling. Pure parts 
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
@@ -70,6 +71,10 @@ def parse_progress(text: str) -> Progress | None:
         if f.get("name"):
             devices[f["name"]] = DeviceProgress(f.get("conn-state", ""), f.get("result") or None)
     return Progress(tid, fields.get("state", ""), devices)
+
+
+def _log(msg: str) -> None:
+    print(f"progress: {msg}", file=sys.stderr, flush=True)
 
 
 class Subscription:
@@ -153,6 +158,7 @@ class ProgressHub:
                 async for line in self._source():
                     if line is None:
                         self.connected, self.error, delay = True, None, 2.0
+                        _log("stream open")
                     elif line.startswith("data:"):
                         data.append(line[5:].removeprefix(" "))
                     elif line == "" and data:
@@ -164,6 +170,7 @@ class ProgressHub:
             except Exception as e:  # refused, 404/406 (streams not served), timeout: keep trying, slowly
                 self.error = str(e) or type(e).__name__
             self.connected = False
+            _log(f"stream down: {self.error}; retry in {delay:.0f}s")
             self._prune()
             if not self._subs:
                 return

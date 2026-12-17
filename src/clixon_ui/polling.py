@@ -52,7 +52,7 @@ def _changed(page, is_hidden: bool) -> None:
         background_tasks.create(refresh(), name="refresh after tab became visible")
 
 
-def follow(client, refresh, on_event=None, *, fallback: float = 5.0, safety: float = 60.0) -> None:
+def follow(client, refresh, on_event=None, *, busy=None, fallback: float = 5.0, safety: float = 60.0, settle: float = 20.0) -> None:
     """Keep a page current from the controller's progress stream instead of polling it every few seconds.
 
     `on_event(progress)` runs for each event (patch what is on screen, no controller call). When an event says a
@@ -65,7 +65,7 @@ def follow(client, refresh, on_event=None, *, fallback: float = 5.0, safety: flo
         poll(fallback, refresh)
         return
     sub = hub.subscribe()
-    state = {"last": time.monotonic()}
+    state = {"last": time.monotonic(), "settle_until": 0.0}
 
     async def run() -> None:
         state["last"] = time.monotonic()
@@ -78,13 +78,17 @@ def follow(client, refresh, on_event=None, *, fallback: float = 5.0, safety: flo
         if on_event:
             for p in events:
                 on_event(p)
+        if any(p.terminal for p in events):
+            state["settle_until"] = time.monotonic() + settle
         if any(p.terminal for p in events) and not hidden():  # a hidden tab refreshes when it is shown again
             client.invalidate()
             await run()
 
     async def periodic() -> None:
-        due = safety if hub.connected else fallback
-        if time.monotonic() - state["last"] >= due:
+        now = time.monotonic()
+        fast = not hub.connected or now < state["settle_until"] or bool(busy and busy())
+        if now - state["last"] >= (fallback if fast else safety):
+            client.invalidate()
             await run()
 
     ui.timer(0.3, drain)

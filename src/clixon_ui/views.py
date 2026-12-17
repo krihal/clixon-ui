@@ -413,7 +413,8 @@ async def devices_page():
             tbl.update()
 
     await refresh()
-    polling.follow(client, refresh, on_progress, fallback=POLL_SECONDS)
+    polling.follow(client, refresh, on_progress, fallback=POLL_SECONDS,
+                   busy=lambda: any(r.get('conn-state') not in ('OPEN', 'CLOSED', 'DISABLED') for r in rows))
 
 
 MODES = {
