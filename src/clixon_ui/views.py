@@ -209,13 +209,14 @@ def fmt_ts(ts: str | None) -> str:
         return ts
 
 
-async def run_many(label: str, starters: dict, limit: int = 8, count: int | None = None) -> dict:
+async def run_many(label: str, starters: dict, limit: int = 8, count: int | None = None, toast: bool | None = None) -> dict:
     """Run one controller RPC per device **concurrently** and wait for all their transactions.
 
     `starters` maps device name -> zero-argument callable returning the coroutine that starts the RPC
     (and yields a tid). At most `limit` (default 8) run at once (the controller's web server answers 502 under heavy
     parallelism). Shows one progress toast and one summary. Returns {device: transaction or error string}.
-    `count` is the number of devices shown in the toasts when one starter covers several (a glob pull)."""
+    `count` is the number of devices shown in the toasts when one starter covers several (a glob pull).
+    `toast`: show the progress toast; default only when there is no live progress stream (Devices shows it in the table)."""
     gate = asyncio.Semaphore(limit)
     page = ui.context.client  # the user may leave the page while a long pull runs: the caller's slot is gone by then
 
@@ -233,32 +234,22 @@ async def run_many(label: str, starters: dict, limit: int = 8, count: int | None
                 tid = await start()
                 if tid is None:
                     return name, "no transaction id returned"
-                tr = await client.wait_transaction(int(tid), timeout=180, interval=0.5,
-                                                   on_progress=lambda p: show_progress(name, p))
+                tr = await client.wait_transaction(int(tid), timeout=180, interval=0.5)
                 return name, tr or "no result"
             except (RestconfError, TimeoutError) as e:
                 return name, str(e) or type(e).__name__
 
-    def show_progress(name: str, p) -> None:
-        """Live text in the toast from the controller's progress stream (not sent when it is unavailable)."""
-        if len(p.devices) > 1:
-            text = f"{label}: {p.finished} of {len(p.devices)} devices done"
-        else:
-            dev = next(iter(p.devices.values()), None)
-            text = f"{label}: {name} · {(dev.conn_state if dev and dev.result is None else p.state).lower()}"
-        try:
-            n.message = text
-        except RuntimeError:
-            pass  # toast already gone
-
     total = count or len(starters)
+    if toast is None:  # the Devices page shows progress in its state column while the progress stream is up
+        toast = not (client.progress and client.progress.connected)
     n = ui.notification(f"{label}: {total} device{'s' if total != 1 else ''}{' in parallel' if limit > 1 and not count else ''}…",
-                        spinner=True, timeout=None)
+                        spinner=True, timeout=None) if toast else None
     try:
         done = dict(await asyncio.gather(*(one(name, st) for name, st in starters.items())))
     finally:
         try:
-            n.dismiss()
+            if n:
+                n.dismiss()
         except RuntimeError:
             pass
     bad = {name: (r if isinstance(r, str) else (r.get("reason") or r.get("result") or "failed").strip())
@@ -319,7 +310,9 @@ async def devices_page():
             <q-item clickable class="wr" @click="$parent.$emit('act', {kind:'delete', name:props.row.name})"><q-item-section>Delete</q-item-section></q-item>
           </q-list></q-menu></q-btn></q-td>'''
     state_cell = '''
-        <q-td :props="props"><span :class="'pill pill-'+(props.value=='OPEN'||props.value=='CLOSED'||props.value=='DISABLED'?props.value:'other')">{{props.value}}</span></q-td>'''
+        <q-td :props="props"><span :class="'pill pill-'+(props.value=='OPEN'||props.value=='CLOSED'||props.value=='DISABLED'?props.value:'other')">{{props.value}}</span>
+          <span v-if="props.row.activity || !['OPEN','CLOSED','DISABLED'].includes(props.value)" class="mut text-xs ml-2 whitespace-nowrap">
+            <q-spinner size="12px" class="mr-1" />{{props.row.activity}}</span></q-td>'''
 
     async def refresh():
         try:
@@ -404,13 +397,16 @@ async def devices_page():
         tbl.bind_filter_from(search, "value")
 
     def on_progress(p) -> None:
-        """Show connection states as the controller reports them; the end of a transaction reloads the list."""
+        """Show what the controller reports in the state column; the end of a transaction reloads the list."""
         changed = False
         by_name = {r["name"]: r for r in rows}
         for name, dev in p.devices.items():
             row = by_name.get(name)
-            if row and row.get("conn-state") != dev.conn_state:
-                row["conn-state"] = dev.conn_state
+            if not row:
+                continue
+            activity = "" if dev.result is not None or p.terminal else p.state.lower()  # "actions" = running the transaction
+            if row.get("conn-state") != dev.conn_state or row.get("activity", "") != activity:
+                row["conn-state"], row["activity"] = dev.conn_state, activity
                 changed = True
         if changed and not tbl.is_deleted:
             summary.set_text(f"{len(rows)} total · {sum(r['conn-state'] == 'OPEN' for r in rows)} open")

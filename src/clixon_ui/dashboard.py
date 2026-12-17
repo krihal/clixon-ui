@@ -179,7 +179,7 @@ async def _open_closed(names: list[str]) -> None:
     if ok:
         # OPEN on "*" only opens enabled devices that are closed: open ones are left alone and disabled ones skipped,
         # which is exactly "every closed device", in one controller transaction
-        await views.run_many("Open", {"all closed devices": lambda: views.client.connection_change("*", "OPEN")}, limit=1, count=len(names))
+        await views.run_many("Open", {"all closed devices": lambda: views.client.connection_change("*", "OPEN")}, limit=1, count=len(names), toast=True)
 
 
 def _attention(s: dict) -> None:
