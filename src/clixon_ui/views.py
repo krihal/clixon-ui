@@ -233,10 +233,23 @@ async def run_many(label: str, starters: dict, limit: int = 8, count: int | None
                 tid = await start()
                 if tid is None:
                     return name, "no transaction id returned"
-                tr = await client.wait_transaction(int(tid), timeout=180, interval=0.5)
+                tr = await client.wait_transaction(int(tid), timeout=180, interval=0.5,
+                                                   on_progress=lambda p: show_progress(name, p))
                 return name, tr or "no result"
             except (RestconfError, TimeoutError) as e:
                 return name, str(e) or type(e).__name__
+
+    def show_progress(name: str, p) -> None:
+        """Live text in the toast from the controller's progress stream (not sent when it is unavailable)."""
+        if len(p.devices) > 1:
+            text = f"{label}: {p.finished} of {len(p.devices)} devices done"
+        else:
+            dev = next(iter(p.devices.values()), None)
+            text = f"{label}: {name} · {(dev.conn_state if dev and dev.result is None else p.state).lower()}"
+        try:
+            n.message = text
+        except RuntimeError:
+            pass  # toast already gone
 
     total = count or len(starters)
     n = ui.notification(f"{label}: {total} device{'s' if total != 1 else ''}{' in parallel' if limit > 1 and not count else ''}…",
@@ -390,8 +403,21 @@ async def devices_page():
         tbl.on("rowDblclick", lambda e: ui.navigate.to(f"/devices/{e.args[1]['name']}"))
         tbl.bind_filter_from(search, "value")
 
+    def on_progress(p) -> None:
+        """Show connection states as the controller reports them; the end of a transaction reloads the list."""
+        changed = False
+        by_name = {r["name"]: r for r in rows}
+        for name, dev in p.devices.items():
+            row = by_name.get(name)
+            if row and row.get("conn-state") != dev.conn_state:
+                row["conn-state"] = dev.conn_state
+                changed = True
+        if changed and not tbl.is_deleted:
+            summary.set_text(f"{len(rows)} total · {sum(r['conn-state'] == 'OPEN' for r in rows)} open")
+            tbl.update()
+
     await refresh()
-    polling.poll(POLL_SECONDS, refresh)
+    polling.follow(client, refresh, on_progress, fallback=POLL_SECONDS)
 
 
 MODES = {

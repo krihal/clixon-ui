@@ -16,6 +16,7 @@ import httpx
 from .access import is_write
 from .rpcutil import inline_is_read_only, is_read_only
 from .netconfxml import NC, Op, edit_config_body
+from .progress import STREAM, ProgressHub
 
 NS = "clixon-controller"
 JSON = "application/yang-data+json"
@@ -88,6 +89,8 @@ class ClixonClient:
         self._tx_sig = None  # newest transaction seen; a change means the controller did something
         self.write_guard = None  # called with the error text of a write; raises PermissionDenied when the session may not write
         self.on_unreachable = None  # called with the error each time the controller cannot be reached
+        # Live transaction progress (SSE). Not in demo mode: an in-process ASGI transport only returns whole responses.
+        self.progress: ProgressHub | None = ProgressHub(self._progress_source) if transport is None else None
         self._http = httpx.AsyncClient(
             base_url=f"{self.url}/restconf",
             verify=verify,
@@ -97,7 +100,24 @@ class ClixonClient:
         )
 
     async def aclose(self) -> None:
+        if self.progress:
+            self.progress.stop()
         await self._http.aclose()
+
+    async def _progress_source(self):
+        """SSE lines of the controller-transaction-progress stream (clixon native restconf: `<url>/streams/<name>`).
+        Yields None once the stream is open. A read timeout just reconnects, the hub keeps trying."""
+        headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache", **user_headers(self.service_user)}
+        try:
+            async with self._http.stream("GET", f"{self.url}/streams/{STREAM}", headers=headers,
+                                         timeout=httpx.Timeout(30, read=120)) as r:
+                if r.status_code != 200:
+                    raise RestconfError(f"progress stream: HTTP {r.status_code}")
+                yield None
+                async for line in r.aiter_lines():
+                    yield line
+        except httpx.HTTPError as e:
+            raise RestconfError(f"progress stream: {type(e).__name__}: {e}") from e
 
     def invalidate(self) -> None:
         """Forget cached reads (after a write, or before a screen that must show the controller's current state)."""
@@ -486,30 +506,60 @@ class ClixonClient:
         return next(iter(_as_list(data.get(f"{NS}:transaction", []))), None)
 
     async def wait_transaction(self, tid: int, timeout: float = 120, interval: float = 1.0,
-                               on_update=None) -> dict | None:
-        """Poll until the transaction reaches DONE (or vanishes after being seen).
-        `on_update(tr)` is called on every poll in which the transaction is visible."""
+                               on_update=None, on_progress=None) -> dict | None:
+        """Wait until the transaction reaches DONE (or vanishes after being seen).
+        `on_update(tr)` is called on every read of the transaction, `on_progress(Progress)` for every progress event
+        of this tid. While the progress stream is up the transaction is read only at the start, when the stream says
+        it ended, and every `SAFETY_POLL` s as a safety net (the stream has no replay and can lag); otherwise every
+        `interval` s."""
         seen: dict | None = None
         misses = 0
-        async with asyncio.timeout(timeout):
-            while True:
-                try:  # one transaction, not the whole history
-                    data = await self.get(f"{NS}:transactions/transaction={tid}")
-                    tr = next(iter(_as_list(data.get(f"{NS}:transaction", []))), None)
-                except RestconfError:
-                    tr = None
-                if tr:
-                    seen, misses = tr, 0
-                    if on_update:
-                        on_update(tr)
-                    if tr.get("state") == "DONE":
-                        self.invalidate()  # the controller has changed state: cached reads are out of date
-                        return tr
-                elif seen:
-                    misses += 1
-                    if misses >= 3:  # gone from the history (or the controller keeps failing): give up with what we saw
-                        return seen
-                await asyncio.sleep(interval)
+        sub = self.progress.subscribe() if self.progress else None  # before the first read: nothing slips between
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    try:  # one transaction, not the whole history
+                        data = await self.get(f"{NS}:transactions/transaction={tid}")
+                        tr = next(iter(_as_list(data.get(f"{NS}:transaction", []))), None)
+                    except RestconfError:
+                        tr = None
+                    if tr:
+                        seen, misses = tr, 0
+                        if on_update:
+                            on_update(tr)
+                        if tr.get("state") == "DONE":
+                            self.invalidate()  # the controller has changed state: cached reads are out of date
+                            return tr
+                    elif seen:
+                        misses += 1
+                        if misses >= 3:  # gone from the history (or the controller keeps failing): give up with what we saw
+                            return seen
+                    await self._pause(sub, tid, interval, on_progress)
+        finally:
+            if sub:
+                sub.close()
+
+    SAFETY_POLL = 10.0
+
+    async def _pause(self, sub, tid: int, interval: float, on_progress) -> None:
+        """Wait before the next read: until the progress stream reports the end of `tid` (relaying its progress),
+        or just `interval` when the stream is not available."""
+        if sub is None or not self.progress.connected:
+            await asyncio.sleep(interval)
+            return
+        end = time.monotonic() + self.SAFETY_POLL
+        while (left := end - time.monotonic()) > 0:
+            p = await sub.get(left)
+            if p is None:
+                if not self.progress.connected:
+                    return
+                continue
+            if p.tid != tid:
+                continue
+            if on_progress:
+                on_progress(p)
+            if p.terminal:
+                return
 
 
 def _as_list(x: Any) -> list:

@@ -5,6 +5,8 @@ us when the tab is hidden or shown again (`visibilitychange`); hidden tabs skip 
 
 from __future__ import annotations
 
+import time
+
 from nicegui import background_tasks, ui
 
 _hidden: set = set()  # clients (browser tabs) that are currently hidden
@@ -25,8 +27,9 @@ def hidden(page=None) -> bool:
     return (page or ui.context.client) in _hidden
 
 
-def poll(interval: float, refresh) -> ui.timer:
-    """`ui.timer(interval, refresh)` that does nothing while the tab is hidden. `refresh` is an async function."""
+def poll(interval: float, refresh, wake=None) -> ui.timer:
+    """`ui.timer(interval, refresh)` that does nothing while the tab is hidden. `refresh` is an async function;
+    `wake` (default `refresh`) is what runs once when the tab is shown again."""
     page = ui.context.client
 
     async def tick() -> None:
@@ -34,7 +37,7 @@ def poll(interval: float, refresh) -> ui.timer:
             await refresh()
 
     timer = ui.timer(interval, tick)
-    _wake.setdefault(page, []).append((timer, refresh))
+    _wake.setdefault(page, []).append((timer, wake or refresh))
     return timer
 
 
@@ -47,3 +50,42 @@ def _changed(page, is_hidden: bool) -> None:
     _wake[page] = alive
     for _, refresh in alive:
         background_tasks.create(refresh(), name="refresh after tab became visible")
+
+
+def follow(client, refresh, on_event=None, *, fallback: float = 5.0, safety: float = 60.0) -> None:
+    """Keep a page current from the controller's progress stream instead of polling it every few seconds.
+
+    `on_event(progress)` runs for each event (patch what is on screen, no controller call). When an event says a
+    transaction ended, the cached reads are dropped and `refresh()` runs once. Without a stream (demo, not served,
+    controller down) it polls every `fallback` s. With the stream up a refresh still runs every `safety` s, because
+    changes made outside a transaction (a device dropping its session) send no event.
+    Call it from the page builder: the timers are deleted with the page."""
+    hub = client.progress
+    if hub is None:
+        poll(fallback, refresh)
+        return
+    sub = hub.subscribe()
+    state = {"last": time.monotonic()}
+
+    async def run() -> None:
+        state["last"] = time.monotonic()
+        await refresh()
+
+    async def drain() -> None:
+        events = sub.drain()
+        if not events:
+            return
+        if on_event:
+            for p in events:
+                on_event(p)
+        if any(p.terminal for p in events) and not hidden():  # a hidden tab refreshes when it is shown again
+            client.invalidate()
+            await run()
+
+    async def periodic() -> None:
+        due = safety if hub.connected else fallback
+        if time.monotonic() - state["last"] >= due:
+            await run()
+
+    ui.timer(0.3, drain)
+    poll(1.0, periodic, wake=run)

@@ -335,4 +335,4 @@ async def dashboard_page() -> None:
             _grid(pinned_items, s, show_tx)
 
     await refresh()
-    polling.poll(REFRESH_SECONDS, refresh)
+    polling.follow(views.client, refresh, fallback=REFRESH_SECONDS)

@@ -58,7 +58,7 @@ Keep logic pure and testable; keep NiceGUI calls in the `*_views.py` / `forms.py
   `ClixonClient.rpc(name, **params)` takes `name` positionally, so an RPC input called `name` needs its own method
   (see `device_schemas`).
 - RPCs return a `tid`; poll `/data/clixon-controller:transactions/transaction=<tid>` until `state == DONE`
-  (`wait_transaction`). Results of device RPCs come from `device-rpc-result`. Streams/SSE are not usable (406).
+  (`wait_transaction`). Results of device RPCs come from `device-rpc-result`. Streams: see "Progress stream" below.
 - The controller's nginx answers **502 above ~15 parallel requests**. Cap concurrency (we use 4) and keep the retry.
 - Candidate datastore is **readable** at `/restconf/ds/ietf-datastores:candidate/...`. Do **not write** there: the RESTCONF
   daemon sends `edit-config cl:autocommit="true"`, so every PUT/DELETE is committed at once (services re-run). Writes go
@@ -98,6 +98,14 @@ Keep logic pure and testable; keep NiceGUI calls in the `*_views.py` / `forms.py
   Junos CLI works as an inline RPC `{"command": "show version"}`; reply is structured data.
 - Device RPC list: `get-device-schema` (detail=true per module). Junos has ~170 `junos-rpc-*` modules (~15 MB,
   ~6,400 RPCs). `get-*` RPCs are read-only, everything else asks for confirmation.
+
+## Progress stream (`progress.py`, `polling.follow`)
+
+- Clixon's native RESTCONF serves SSE at `<url>/streams/controller-transaction-progress` (not under `/restconf`, XML only, no replay). One notification per transaction-state or device conn-state change: `tid`, `state` (INIT/ACTIONS/RESOLVED/DONE), devices with `conn-state` and `result` once they left the transaction. A lagging snapshot: the transaction itself stays authoritative.
+- `client.progress` (`ProgressHub`) keeps ONE stream open while anyone listens and fans out; it retries with backoff and `connected` is False when the stream is unavailable. Demo mode has none (in-process ASGI cannot stream), so it polls.
+- `wait_transaction` reads the transaction at the start, when the stream reports RESOLVED/DONE, and every 10 s as a safety net; without the stream it polls every `interval`. `on_progress(Progress)` feeds the toast in `views.run_many`.
+- Devices and Dashboard use `polling.follow(client, refresh, on_event)`: Devices patches `conn-state` in place per event, both refresh once when a transaction ends, every 60 s as a safety net (a device dropping its session sends no event), and fall back to the old 5 s / 10 s poll when there is no stream.
+- Verified against a fake SSE server (`tests/test_progress.py`, httpx streaming) only, not a live controller.
 
 ## Single-page structure (read before adding a page)
 
