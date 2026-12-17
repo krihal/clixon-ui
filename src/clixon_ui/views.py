@@ -676,6 +676,11 @@ async def transactions_page():
             rows, "tid", RAIL_TRANSACTION)
         t.add_slot("body-cell-result", '''
             <q-td :props="props"><span v-if="props.value" :class="'pill pill-' + (props.value=='SUCCESS'?'OPEN':props.value=='FAILED'||props.value=='ERROR'?'CLOSED':'other')">{{props.value}}</span></q-td>''')
+        t.add_slot("body-cell-state", '''
+            <q-td :props="props"><div class="row items-center no-wrap">
+              <span>{{props.value}}</span>
+              <span v-if="props.value != 'DONE'" class="mut text-xs ml-2 row items-center no-wrap">
+                <q-spinner size="14px" /><span v-if="props.row.progress" class="ml-1 whitespace-nowrap">{{props.row.progress}}</span></span></div></q-td>''')
         t.on("rowClick", lambda e: show(e.args[1]["tid"]))
 
         async def refresh() -> None:
@@ -692,8 +697,20 @@ async def transactions_page():
                 t.rows = rows
                 t.update()
 
+        def on_progress(p) -> bool:
+            """Live state and device count of a running transaction; an unknown tid means a new one: reload."""
+            row = next((r for r in rows if str(r["tid"]) == str(p.tid)), None)
+            if row is None:
+                return True
+            progress = f"{p.finished}/{len(p.devices)} devices" if p.devices and not p.terminal else ""
+            if (row.get("state"), row.get("progress", "")) != (p.state, progress) and row.get("state") != "DONE":
+                row["state"], row["progress"] = p.state, progress
+                t.update()
+            return False
+
     await refresh()
-    polling.poll(POLL_SECONDS, refresh)
+    polling.follow(client, refresh, on_progress, fallback=POLL_SECONDS,
+                   busy=lambda: any(r.get("state") != "DONE" for r in rows))
 
 
 async def raw_page():

@@ -55,7 +55,7 @@ def _changed(page, is_hidden: bool) -> None:
 def follow(client, refresh, on_event=None, *, busy=None, fallback: float = 5.0, safety: float = 60.0, settle: float = 20.0) -> None:
     """Keep a page current from the controller's progress stream instead of polling it every few seconds.
 
-    `on_event(progress)` runs for each event (patch what is on screen, no controller call). When an event says a
+    `on_event(progress)` runs for each event (patch what is on screen, no controller call; return True to ask for a reload). When an event says a
     transaction ended, the cached reads are dropped and `refresh()` runs once. Without a stream (demo, not served,
     controller down) it polls every `fallback` s. With the stream up a refresh still runs every `safety` s, because
     changes made outside a transaction (a device dropping its session) send no event.
@@ -75,12 +75,13 @@ def follow(client, refresh, on_event=None, *, busy=None, fallback: float = 5.0, 
         events = sub.drain()
         if not events:
             return
+        wanted = False
         if on_event:
             for p in events:
-                on_event(p)
+                wanted = bool(on_event(p)) or wanted  # True = "this needs a reload" (something the page does not know yet)
         if any(p.terminal for p in events):
             state["settle_until"] = time.monotonic() + settle
-        if any(p.terminal for p in events) and not hidden():  # a hidden tab refreshes when it is shown again
+        if (wanted or any(p.terminal for p in events)) and not hidden():  # a hidden tab refreshes when it is shown again
             client.invalidate()
             await run()
 
