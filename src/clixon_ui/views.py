@@ -310,9 +310,10 @@ async def devices_page():
             <q-item clickable class="wr" @click="$parent.$emit('act', {kind:'delete', name:props.row.name})"><q-item-section>Delete</q-item-section></q-item>
           </q-list></q-menu></q-btn></q-td>'''
     state_cell = '''
-        <q-td :props="props"><span :class="'pill pill-'+(props.value=='OPEN'||props.value=='CLOSED'||props.value=='DISABLED'?props.value:'other')">{{props.value}}</span>
-          <span v-if="props.row.activity || !['OPEN','CLOSED','DISABLED'].includes(props.value)" class="mut text-xs ml-2 whitespace-nowrap">
-            <q-spinner size="12px" class="mr-1" />{{props.row.activity}}</span></q-td>'''
+        <q-td :props="props"><div class="row items-center no-wrap">
+          <q-spinner v-if="props.row.activity || !['OPEN','CLOSED','DISABLED'].includes(props.value)" size="14px" class="mut mr-2" />
+          <span :class="'pill pill-'+(props.value=='OPEN'||props.value=='CLOSED'||props.value=='DISABLED'?props.value:'other')">{{props.value}}</span>
+          <span v-if="props.row.activity" class="mut text-xs ml-2 whitespace-nowrap">{{props.row.activity}}</span></div></q-td>'''
 
     async def refresh():
         try:
